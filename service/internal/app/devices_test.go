@@ -97,3 +97,22 @@ func TestDeviceRegistrationIsValidated(t *testing.T) {
 		}
 	}
 }
+
+func TestLate410DoesNotExpireATokenThatWasJustReRegistered(t *testing.T) {
+	gw := newFakeGateway(t)
+	svc := startService(t, testConfig(t, gw))
+	svc.registerDevice("nurse_ann", "tok_shared_phone")
+	// The old registration's push comes back 410, slowly (but inside the
+	// 200ms test attempt timeout, so it really is a 410 and not a timeout).
+	gw.Script("tok_shared_phone", reply{status: http.StatusGone, hang: 150 * time.Millisecond})
+
+	svc.notify(event("evt_for_ann", "nurse_ann", "normal"))
+	waitUntil(t, func() bool { return len(gw.Seen()) == 1 }) // in flight
+	svc.registerDevice("nurse_bob", "tok_shared_phone")      // a fresh registration
+	svc.notify(event("evt_for_bob", "nurse_bob", "high"))
+
+	gw.WaitAccepted(1)
+	if got := gw.AcceptedFor("tok_shared_phone"); !slices.Equal(got, []string{"evt_for_bob"}) {
+		t.Fatalf("re-registered device received %v, want [evt_for_bob]", got)
+	}
+}

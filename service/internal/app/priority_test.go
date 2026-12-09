@@ -12,7 +12,7 @@ func TestHighPriorityEventOvertakesOtherRecipientsBacklog(t *testing.T) {
 	gw := newFakeGateway(t)
 	gw.SetDefault(reply{status: http.StatusAccepted, hang: 20 * time.Millisecond}) // a slow gateway
 	cfg := testConfig(t, gw)
-	cfg.GatewayConcurrency = 1 // so a backlog forms
+	cfg.Delivery.GatewayConcurrency = 1 // so a backlog forms
 	svc := startService(t, cfg)
 
 	const backlog = 30

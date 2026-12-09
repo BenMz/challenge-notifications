@@ -76,11 +76,12 @@ func (a *API) metrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"events_accepted": m.EventsAccepted,
-		"deliveries":      m.Deliveries,
-		"attempts":        m.Attempts,
-		"late":            m.Late,
-		"late_after_ms":   a.lateAfter.Milliseconds(),
+		"events_accepted":           m.EventsAccepted,
+		"events_without_deliveries": m.EventsWithoutDeliveries,
+		"deliveries":                m.Deliveries,
+		"attempts":                  m.Attempts,
+		"late":                      m.Late,
+		"late_after_ms":             a.lateAfter.Milliseconds(),
 		"latency_ms": map[string]any{
 			"p50": m.P50.Milliseconds(), "p95": m.P95.Milliseconds(), "p99": m.P99.Milliseconds(),
 		},

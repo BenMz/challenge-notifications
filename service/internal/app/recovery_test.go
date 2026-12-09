@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -11,7 +12,10 @@ import (
 func TestDeliveriesSurviveACrash(t *testing.T) {
 	gw := newFakeGateway(t)
 	cfg := testConfig(t, gw)
-	cfg.AttemptTimeout = 10 * time.Second // the crash happens mid-Attempt, not at its timeout
+	// The crash comes milliseconds after the push is sent, well inside this
+	// timeout. Keep it short: the restarted instance holds the interrupted
+	// Delivery until the timeout has passed before re-sending (docs/adr/0001).
+	cfg.Delivery.AttemptTimeout = time.Second
 	first := startService(t, cfg)
 	first.registerDevice("user_42", "tok_phone")
 	gw.Script("tok_phone", reply{status: http.StatusAccepted, hang: time.Minute})
@@ -37,7 +41,7 @@ func TestDeliveriesSurviveACrash(t *testing.T) {
 func TestGracefulShutdownFinishesInFlightAttemptsAndRefusesNewEvents(t *testing.T) {
 	gw := newFakeGateway(t)
 	cfg := testConfig(t, gw)
-	cfg.AttemptTimeout = 5 * time.Second
+	cfg.Delivery.AttemptTimeout = 5 * time.Second
 	first := startService(t, cfg)
 	first.registerDevice("user_42", "tok_phone")
 	gw.Script("tok_phone", reply{status: http.StatusAccepted, hang: 300 * time.Millisecond})
@@ -51,9 +55,20 @@ func TestGracefulShutdownFinishesInFlightAttemptsAndRefusesNewEvents(t *testing.
 		defer cancel()
 		done <- first.app.Shutdown(ctx)
 	}()
+	// Probe until /notify refuses. Probes go to a user with no Devices: one
+	// that lands before draining starts is legitimately accepted, and must
+	// not add a Delivery to the device under test.
+	var refusedID string
+	probes := 0
 	waitUntil(t, func() bool {
-		code, _ := first.do("POST", "/notify", event("evt_refused", "user_42", "high"))
-		return code == http.StatusServiceUnavailable
+		probes++
+		id := fmt.Sprintf("evt_probe_%d", probes)
+		code, _ := first.do("POST", "/notify", event(id, "user_without_devices", "high"))
+		if code == http.StatusServiceUnavailable {
+			refusedID = id
+			return true
+		}
+		return false
 	})
 	if err := <-done; err != nil {
 		t.Fatalf("Shutdown: %v", err)
@@ -68,13 +83,16 @@ func TestGracefulShutdownFinishesInFlightAttemptsAndRefusesNewEvents(t *testing.
 	if got := gw.AcceptedFor("tok_phone"); !slices.Equal(got, []string{"evt_1", "evt_2"}) {
 		t.Fatalf("device received %v, want [evt_1 evt_2]", got)
 	}
+	if code, _ := second.do("GET", "/events/"+refusedID, nil); code != http.StatusNotFound {
+		t.Fatalf("refused %s: GET /events gave %d, want 404 (never stored)", refusedID, code)
+	}
 }
 
 func TestPushThatLandedDuringACrashIsNotResent(t *testing.T) {
 	gw := newFakeGateway(t)
 	pub := newFront(t)
 	cfg := testConfig(t, gw)
-	cfg.AttemptTimeout = time.Second // the gateway answers well within this
+	cfg.Delivery.AttemptTimeout = time.Second // the gateway answers well within this
 	first := startBehind(t, pub, cfg)
 	first.registerDevice("user_42", "tok_phone")
 	// The push lands 500ms after it was sent, after the crash below.
@@ -97,7 +115,7 @@ func TestPushLostDuringACrashIsResentAfterItsTimeout(t *testing.T) {
 	gw := newFakeGateway(t)
 	pub := newFront(t)
 	cfg := testConfig(t, gw)
-	cfg.AttemptTimeout = time.Second
+	cfg.Delivery.AttemptTimeout = time.Second
 	first := startBehind(t, pub, cfg)
 	first.registerDevice("user_42", "tok_phone")
 	gw.Script("tok_phone", reply{status: http.StatusAccepted, hang: time.Minute}) // dropped
@@ -111,5 +129,30 @@ func TestPushLostDuringACrashIsResentAfterItsTimeout(t *testing.T) {
 	gw.WaitAccepted(1)
 	if got := gw.AcceptedFor("tok_phone"); !slices.Equal(got, []string{"evt_1"}) {
 		t.Fatalf("device received %v, want [evt_1]", got)
+	}
+}
+
+func TestStoreStaysUsableUntilCloseAfterShutdown(t *testing.T) {
+	gw := newFakeGateway(t)
+	svc := startService(t, testConfig(t, gw))
+	svc.registerDevice("user_42", "tok_phone")
+	svc.notify(event("evt_1", "user_42", "high"))
+	gw.WaitAccepted(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := svc.app.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	// The HTTP server is still finishing requests at this point: a late
+	// gateway callback and an operator's lookup must still be served.
+	if code, out := svc.do("POST", "/callbacks/delivery", map[string]string{
+		"event_id": "evt_1", "device_token": "tok_phone", "status": "delivered",
+	}); code != http.StatusOK {
+		t.Fatalf("callback after Shutdown: %d %v, want 200", code, out)
+	}
+	if code, _ := svc.do("GET", "/events/evt_1", nil); code != http.StatusOK {
+		t.Fatalf("GET /events after Shutdown: %d, want 200", code)
 	}
 }

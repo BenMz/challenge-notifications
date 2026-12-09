@@ -8,7 +8,7 @@
 //	DB_PATH=./data/notifier.db
 //	GATEWAY_CONCURRENCY=256         max gateway calls in flight
 //	ATTEMPT_TIMEOUT=4.5s            per push; must stay above the gateway's worst-case latency
-//	AUTO_PROVISION_DEVICES=one      one | random | off, for Recipients with no Devices
+//	AUTO_PROVISION_DEVICES=off      off | one | random: stand-in Devices for Recipients with none (load tests only)
 //	LOG_LEVEL=info                  debug | info | warn | error
 package main
 
@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -58,7 +59,7 @@ func run() error {
 		if err != nil || n < 1 {
 			return fmt.Errorf("GATEWAY_CONCURRENCY must be a positive integer, got %q", v)
 		}
-		cfg.GatewayConcurrency = n
+		cfg.Delivery.GatewayConcurrency = n
 	}
 
 	if v := os.Getenv("ATTEMPT_TIMEOUT"); v != "" {
@@ -66,20 +67,29 @@ func run() error {
 		if err != nil || d <= 0 {
 			return fmt.Errorf("ATTEMPT_TIMEOUT must be a positive duration like 5s, got %q", v)
 		}
-		cfg.AttemptTimeout = d
+		cfg.Delivery.AttemptTimeout = d
 	}
 
+	// Bind the port before anything touches the database. app.New runs crash
+	// recovery and starts delivery workers; a second instance that cannot
+	// get the port must exit before it marks the running instance's
+	// in-flight Attempts interrupted or starts sending the same Deliveries.
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		return fmt.Errorf("listen on :%s: %w", port, err)
+	}
 	a, err := app.New(cfg)
 	if err != nil {
+		ln.Close()
 		return err
 	}
-	srv := &http.Server{Addr: ":" + port, Handler: a, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Handler: a, ReadHeaderTimeout: 5 * time.Second}
 
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.ListenAndServe() }()
+	go func() { serveErr <- srv.Serve(ln) }()
 	log.Info("notifier listening", "port", port, "gateway", cfg.GatewayURL, "db", cfg.DBPath,
-		"auto_provision", cfg.AutoProvision, "gateway_concurrency", cfg.GatewayConcurrency,
-		"attempt_timeout", cfg.AttemptTimeout.String())
+		"auto_provision", cfg.AutoProvision, "gateway_concurrency", cfg.Delivery.GatewayConcurrency,
+		"attempt_timeout", cfg.Delivery.AttemptTimeout.String())
 
 	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
@@ -90,17 +100,23 @@ func run() error {
 	case <-stop.Done():
 	}
 
-	// Graceful: refuse new Events, let in-flight Attempts finish and be
-	// recorded, then stop serving. Anything left is re-sent on restart.
+	// Graceful, in order: refuse new Events and let in-flight Attempts finish
+	// and be recorded; then stop the HTTP server (late callbacks are still
+	// recorded meanwhile); only then close the store. Anything left in flight
+	// is re-sent on restart.
 	log.Info("shutting down")
-	ctx, done := context.WithTimeout(context.Background(), 5*time.Second)
-	defer done()
-	drainErr := a.Shutdown(ctx)
-	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	drainCtx, drainDone := context.WithTimeout(context.Background(), 5*time.Second)
+	defer drainDone()
+	if err := a.Shutdown(drainCtx); err != nil {
+		log.Warn("in-flight attempts abandoned; they will be re-sent on restart", "err", err)
+	}
+	httpCtx, httpDone := context.WithTimeout(context.Background(), 2*time.Second)
+	defer httpDone()
+	if err := srv.Shutdown(httpCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Warn("http shutdown", "err", err)
 	}
-	if drainErr != nil {
-		log.Warn("in-flight attempts abandoned; they will be re-sent on restart", "err", drainErr)
+	if err := a.Close(); err != nil {
+		log.Warn("close store", "err", err)
 	}
 	log.Info("stopped")
 	return nil

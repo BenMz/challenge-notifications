@@ -10,6 +10,7 @@ import (
 	"context"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
 	"sync"
 	"time"
 
@@ -17,6 +18,10 @@ import (
 	"github.com/benmz/challenge-notifications/service/internal/store"
 )
 
+// Config is the single definition of the engine's settings. app.Config
+// holds it whole and passes it through, rather than copying fields one by
+// one: a copied field that is forgotten silently stays zero, which happened
+// to AttemptTimeout and LateAfter.
 type Config struct {
 	CallbackURL        string // passed on every push so the gateway can confirm delivery
 	GatewayConcurrency int    // max gateway calls in flight across all Devices
@@ -28,6 +33,11 @@ type Config struct {
 	BackoffCapHigh   time.Duration
 	BackoffCapNormal time.Duration
 	RetryAfterJitter time.Duration
+	// RetryAfterCap bounds how long one 429 can stall a Device. The
+	// provider's wait is honoured up to this; longer requests are cut to it
+	// (and logged), because an hour-long stall would hold back every later
+	// Event to that phone.
+	RetryAfterCap time.Duration
 
 	LateAfter time.Duration // only used to flag late deliveries in logs
 
@@ -131,13 +141,26 @@ func (e *Engine) work(token string, wake chan struct{}) {
 		case gateway.Expired:
 			log.Warn("device expired; its pending deliveries are ended")
 			continue
+		case gateway.Rejected:
+			log.Error("push rejected permanently; delivery failed", "err", errString(out.Err))
+			continue
 		case gateway.RateLimited:
-			wait := out.RetryAfter + jitter(e.cfg.RetryAfterJitter)
+			asked := out.RetryAfter
+			if e.cfg.RetryAfterCap > 0 && asked > e.cfg.RetryAfterCap {
+				log.Warn("Retry-After longer than the cap; waiting the cap instead",
+					"retry_after_ms", asked.Milliseconds(), "cap_ms", e.cfg.RetryAfterCap.Milliseconds())
+				asked = e.cfg.RetryAfterCap
+			}
+			wait := asked + jitter(e.cfg.RetryAfterJitter)
 			log.Info("rate limited; retrying", "wait_ms", wait.Milliseconds())
 			e.sleep(wait)
 		default:
 			wait := e.backoff(d.Priority, failures)
-			log.Info("attempt failed; retrying", "wait_ms", wait.Milliseconds(), "err", errString(out.Err))
+			level := slog.LevelInfo
+			if out.Status == http.StatusUnauthorized || out.Status == http.StatusForbidden {
+				level = slog.LevelError // needs an operator: fix the gateway credentials
+			}
+			log.Log(e.ctx, level, "attempt failed; retrying", "wait_ms", wait.Milliseconds(), "err", errString(out.Err))
 			e.sleep(wait)
 		}
 		failures++
@@ -229,6 +252,8 @@ func (e *Engine) deliver(d store.Delivery) (out gateway.Outcome, ok bool) {
 		res.Outcome = store.OutcomeRateLimited
 	case gateway.Timeout:
 		res.Outcome = store.OutcomeTimeout
+	case gateway.Rejected:
+		res.Outcome = store.OutcomeRejected
 	default:
 		res.Outcome = store.OutcomeTransient
 	}

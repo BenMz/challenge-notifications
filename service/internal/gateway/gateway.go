@@ -21,12 +21,13 @@ const (
 	Accepted    Kind = iota // 202: the push was accepted; the Delivery is Delivered
 	Expired                 // 410: the token is permanently gone
 	RateLimited             // 429: wait RetryAfter, then retry
-	Transient               // 5xx or unexpected: retry with backoff
+	Transient               // 5xx, 401/403 or network error: retry with backoff
 	Timeout                 // no response in time: treat as dropped, retry
+	Rejected                // other 4xx: this push will never succeed; stop retrying it
 )
 
 func (k Kind) String() string {
-	return [...]string{"accepted", "expired", "rate_limited", "transient", "timeout"}[k]
+	return [...]string{"accepted", "expired", "rate_limited", "transient", "timeout", "rejected"}[k]
 }
 
 // Outcome is the classified result of one push.
@@ -90,23 +91,37 @@ func (c *Client) Send(ctx context.Context, p Push) Outcome {
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	switch {
-	case resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK:
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		return Outcome{Kind: Accepted, Status: resp.StatusCode}
 	case resp.StatusCode == http.StatusGone:
 		return Outcome{Kind: Expired, Status: resp.StatusCode}
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return Outcome{Kind: RateLimited, Status: resp.StatusCode,
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		// Our credentials, not this push: every Device is affected and fixing
+		// the config recovers them all, so keep retrying rather than fail.
+		return Outcome{Kind: Transient, Status: resp.StatusCode,
+			Err: fmt.Errorf("gateway rejected our credentials (%d)", resp.StatusCode)}
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return Outcome{Kind: Rejected, Status: resp.StatusCode,
+			Err: fmt.Errorf("gateway rejected the push permanently (%d)", resp.StatusCode)}
 	default:
 		return Outcome{Kind: Transient, Status: resp.StatusCode,
 			Err: fmt.Errorf("gateway returned %d", resp.StatusCode)}
 	}
 }
 
-// parseRetryAfter reads a delay in seconds; anything else means one second.
+// parseRetryAfter reads both forms HTTP allows (RFC 9110): delay-seconds
+// ("120") or an HTTP-date. A missing or unreadable header means one second,
+// which clears the mock gateway's one-second rate-limit window. A date in the
+// past means retry now. The engine caps long waits.
 func parseRetryAfter(v string) time.Duration {
 	if secs, err := strconv.Atoi(v); err == nil && secs >= 0 {
 		return time.Duration(secs) * time.Second
+	}
+	if at, err := http.ParseTime(v); err == nil {
+		return max(time.Until(at), 0)
 	}
 	return time.Second
 }

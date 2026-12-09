@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -30,5 +31,19 @@ func TestInvalidNotifyIsRejectedAndNotStored(t *testing.T) {
 	// Nothing was stored: the same event_id, now valid, is new.
 	if out := svc.notify(event("evt_bad", "user_42", "high")); out["duplicate"] != false {
 		t.Fatalf("valid retry of a rejected event_id reported duplicate: %v", out)
+	}
+}
+
+func TestOversizedRequestIsRejected(t *testing.T) {
+	gw := newFakeGateway(t)
+	svc := startService(t, testConfig(t, gw))
+	ev := event("evt_huge", "user_42", "high")
+	ev["body"] = strings.Repeat("x", 100<<10) // 100 KiB shorthand in Go for 100 × 1024
+
+	if code, _ := svc.do("POST", "/notify", ev); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("got %d, want 413", code)
+	}
+	if code, _ := svc.do("GET", "/events/evt_huge", nil); code != http.StatusNotFound {
+		t.Fatalf("oversized event was stored (GET gave %d)", code)
 	}
 }

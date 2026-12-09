@@ -87,9 +87,12 @@ func (s *Store) History(ctx context.Context, eventID string) (h EventHistory, fo
 // Metrics is a service-wide snapshot.
 type Metrics struct {
 	EventsAccepted int
-	Deliveries     map[string]int // by state
-	Attempts       map[string]int // by outcome; "in_flight" for unfinished
-	Late           int            // Deliveries not Delivered within lateAfter of acceptance
+	// Accepted Events that fanned out to no Device (the Recipient had no
+	// active Devices): nobody will be told about them.
+	EventsWithoutDeliveries int
+	Deliveries              map[string]int // by state
+	Attempts                map[string]int // by outcome; "in_flight" for unfinished
+	Late                    int            // Deliveries not Delivered within lateAfter of acceptance
 	// Acceptance-to-Delivered latency over all Delivered Deliveries.
 	P50, P95, P99 time.Duration
 }
@@ -99,6 +102,12 @@ type Metrics struct {
 func (s *Store) Metrics(ctx context.Context, now time.Time, lateAfter time.Duration) (Metrics, error) {
 	m := Metrics{Deliveries: map[string]int{}, Attempts: map[string]int{}}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&m.EventsAccepted); err != nil {
+		return m, err
+	}
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM events e
+		WHERE NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id = e.event_id)`).
+		Scan(&m.EventsWithoutDeliveries); err != nil {
 		return m, err
 	}
 	if err := countInto(ctx, s.db, m.Deliveries, `SELECT state, COUNT(*) FROM deliveries GROUP BY state`); err != nil {

@@ -4,6 +4,8 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
@@ -83,8 +85,7 @@ func (a *API) notify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req notifyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	if msg := req.validate(); msg != "" {
@@ -113,6 +114,9 @@ func (a *API) notify(w http.ResponseWriter, r *http.Request) {
 		} else {
 			a.log.Info("duplicate event ignored", "event_id", ev.ID)
 		}
+	} else if len(res.Tokens) == 0 {
+		a.log.Warn("event accepted but the recipient has no active devices; nobody will be notified",
+			"event_id", ev.ID, "recipient", ev.Recipient, "priority", ev.Priority)
 	} else {
 		a.log.Info("event accepted", "event_id", ev.ID, "recipient", ev.Recipient,
 			"priority", ev.Priority, "deliveries", len(res.Tokens))
@@ -131,8 +135,7 @@ type deviceRequest struct {
 
 func (a *API) registerDevice(w http.ResponseWriter, r *http.Request) {
 	var req deviceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 	switch {
@@ -182,7 +185,10 @@ type callbackRequest struct {
 // confirmDelivery handles the gateway's delivery callback.
 func (a *API) confirmDelivery(w http.ResponseWriter, r *http.Request) {
 	var req callbackRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.EventID == "" || req.DeviceToken == "" {
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.EventID == "" || req.DeviceToken == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "event_id and device_token are required"})
 		return
 	}
@@ -201,6 +207,26 @@ func (a *API) confirmDelivery(w http.ResponseWriter, r *http.Request) {
 		a.log.Warn("callback for unknown delivery", "event_id", req.EventID, "device", req.DeviceToken)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"confirmed": found})
+}
+
+// maxBodyBytes bounds every request body. Alerts are a few hundred bytes;
+// this is generous but stops one request from exhausting memory.
+const maxBodyBytes = 64 << 10
+
+// decodeJSON reads a size-limited JSON body into v. On failure it writes the
+// response (413 if too large, 400 otherwise) and returns false.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(v)
+	if err == nil {
+		return true
+	}
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		writeJSON(w, http.StatusRequestEntityTooLarge,
+			map[string]any{"error": fmt.Sprintf("body larger than %d bytes", maxBodyBytes)})
+		return false
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+	return false
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

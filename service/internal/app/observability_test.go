@@ -50,7 +50,7 @@ func TestUnknownEventIsNotFound(t *testing.T) {
 func TestMetricsReportLateDeliveriesAndLatency(t *testing.T) {
 	gw := newFakeGateway(t)
 	cfg := testConfig(t, gw)
-	cfg.LateAfter = 500 * time.Millisecond
+	cfg.Delivery.LateAfter = 500 * time.Millisecond
 	svc := startService(t, cfg)
 	svc.registerDevice("user_fast", "tok_fast")
 	svc.registerDevice("user_slow", "tok_slow")
@@ -94,4 +94,19 @@ func deliveryOf(ev map[string]any, token string) map[string]any {
 		}
 	}
 	return nil
+}
+
+func TestEventsWithNoDevicesAreCountedInMetrics(t *testing.T) {
+	gw := newFakeGateway(t)
+	svc := startService(t, testConfig(t, gw)) // auto-provisioning off
+	svc.registerDevice("user_ok", "tok_ok")
+
+	svc.notify(event("evt_nobody_1", "user_without_devices", "high"))
+	svc.notify(event("evt_nobody_2", "user_without_devices", "normal"))
+	svc.notify(event("evt_ok", "user_ok", "normal"))
+
+	_, m := svc.do("GET", "/metrics", nil)
+	if m["events_without_deliveries"] != float64(2) {
+		t.Fatalf("events_without_deliveries = %v, want 2", m["events_without_deliveries"])
+	}
 }

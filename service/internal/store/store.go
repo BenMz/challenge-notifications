@@ -23,6 +23,7 @@ const (
 	StateDelivered = "delivered"
 	StateExpired   = "expired"   // its Device was rejected permanently by the provider
 	StateCancelled = "cancelled" // its Device was removed or moved to another Recipient
+	StateFailed    = "failed"    // the provider rejected this push permanently (e.g. 400, 413)
 )
 
 // Device statuses.
@@ -139,6 +140,11 @@ type Delivery struct {
 	Title      string
 	Body       string
 	AcceptedAt time.Time
+	// Registration identifies the Device registration this Delivery was
+	// loaded under (its registered_at). A 410 only expires the Device if the
+	// registration is still the same, so a late 410 cannot undo a fresh
+	// re-registration.
+	Registration int64
 	// InterruptedAt is when its latest Attempt started, if that Attempt was
 	// cut off by a crash; zero otherwise. The push may still land, so it is
 	// not re-sent until that Attempt would have timed out (docs/adr/0001).
@@ -249,8 +255,8 @@ func (s *Store) RegisterDevice(ctx context.Context, d Device, now time.Time) err
 	}
 	defer tx.Rollback()
 
-	var owner string
-	err = tx.QueryRowContext(ctx, `SELECT user_id FROM devices WHERE token = ?`, d.Token).Scan(&owner)
+	var owner, status string
+	err = tx.QueryRowContext(ctx, `SELECT user_id, status FROM devices WHERE token = ?`, d.Token).Scan(&owner, &status)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if _, err := tx.ExecContext(ctx, `
@@ -269,9 +275,21 @@ func (s *Store) RegisterDevice(ctx context.Context, d Device, now time.Time) err
 			return err
 		}
 	}
+	if owner == d.UserID && status == DeviceActive {
+		// Same user, already active: a no-op (platform may be refreshed).
+		_, err := tx.ExecContext(ctx, `UPDATE devices SET platform = ? WHERE token = ?`, d.Platform, d.Token)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	// Moved or revived: a new registration. registered_at must change even
+	// within the same millisecond, so a 410 for the old one is recognisable.
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE devices SET user_id = ?, platform = ?, status = ? WHERE token = ?`,
-		d.UserID, d.Platform, DeviceActive, d.Token); err != nil {
+		UPDATE devices SET user_id = ?, platform = ?, status = ?,
+		       registered_at = MAX(?, registered_at + 1)
+		WHERE token = ?`,
+		d.UserID, d.Platform, DeviceActive, ms(now), d.Token); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -314,11 +332,15 @@ func (s *Store) NextPending(ctx context.Context, token string) (Delivery, bool, 
 	err := s.db.QueryRowContext(ctx, `
 		SELECT d.id, d.event_id, d.token, d.platform, e.priority, e.title, e.body, e.accepted_at,
 		       (SELECT CASE WHEN a.outcome = ? THEN a.started_at END
-		        FROM attempts a WHERE a.delivery_id = d.id ORDER BY a.id DESC LIMIT 1)
-		FROM deliveries d JOIN events e ON e.event_id = d.event_id
+		        FROM attempts a WHERE a.delivery_id = d.id ORDER BY a.id DESC LIMIT 1),
+		       COALESCE(dev.registered_at, 0)
+		FROM deliveries d
+		JOIN events e ON e.event_id = d.event_id
+		LEFT JOIN devices dev ON dev.token = d.token
 		WHERE d.token = ? AND d.state = ?
 		ORDER BY d.id LIMIT 1`, OutcomeInterrupted, token, StatePending).
-		Scan(&d.ID, &d.EventID, &d.Token, &d.Platform, &d.Priority, &d.Title, &d.Body, &accepted, &interrupted)
+		Scan(&d.ID, &d.EventID, &d.Token, &d.Platform, &d.Priority, &d.Title, &d.Body, &accepted, &interrupted,
+			&d.Registration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Delivery{}, false, nil
 	}
@@ -388,6 +410,7 @@ const (
 	OutcomeRateLimited = "rate_limited"
 	OutcomeTransient   = "transient"
 	OutcomeTimeout     = "timeout"
+	OutcomeRejected    = "rejected"    // permanent 4xx; the Delivery ends Failed
 	OutcomeInterrupted = "interrupted" // the process died while it was in flight
 )
 
@@ -430,6 +453,12 @@ func (s *Store) FinishAttempt(ctx context.Context, attemptID int64, d Delivery, 
 	}
 
 	switch r.Outcome {
+	case OutcomeRejected:
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE deliveries SET state = ?, ended_at = ? WHERE id = ? AND state = ?`,
+			StateFailed, ms(now), d.ID, StatePending); err != nil {
+			return err
+		}
 	case OutcomeDelivered:
 		if _, err := tx.ExecContext(ctx, `
 			UPDATE deliveries SET state = ?, delivered_at = ?, ended_at = ?
@@ -438,12 +467,19 @@ func (s *Store) FinishAttempt(ctx context.Context, attemptID int64, d Delivery, 
 			return err
 		}
 	case OutcomeExpired:
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE devices SET status = ? WHERE token = ?`, DeviceExpired, d.Token); err != nil {
+		// Only if the Device is still the registration this push was sent
+		// under. If it was re-registered meanwhile, the 410 is about the old
+		// registration: the Device and its new Deliveries are left alone.
+		res, err := tx.ExecContext(ctx,
+			`UPDATE devices SET status = ? WHERE token = ? AND registered_at = ?`,
+			DeviceExpired, d.Token, d.Registration)
+		if err != nil {
 			return err
 		}
-		if err := endPending(ctx, tx, d.Token, StateExpired, now); err != nil {
-			return err
+		if n, _ := res.RowsAffected(); n > 0 {
+			if err := endPending(ctx, tx, d.Token, StateExpired, now); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()

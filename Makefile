@@ -2,9 +2,11 @@
 
 PYTHON ?= python3
 GATEWAY_URL ?= http://localhost:9000
+# The local harness never registers devices; give each user a stand-in one.
+AUTO_PROVISION_DEVICES ?= one
 SERVICE_URL ?= http://localhost:8080
 
-.PHONY: help gateway example service test crash-test smoke baseline burst adversarial reset health
+.PHONY: help gateway example service test check bench crash-test smoke baseline burst adversarial reset health
 
 help:
 	@echo "Targets:"
@@ -12,6 +14,8 @@ help:
 	@echo "  example        run the example stub service on :8080 (replace with yours)"
 	@echo "  service        build and run the Go notifier on :8080"
 	@echo "  test           run the notifier's Go tests"
+	@echo "  check          gofmt, go vet, race tests (what CI runs)"
+	@echo "  bench          run every eval scenario with its own gateway and notifier; one table incl. /metrics"
 	@echo "  crash-test     kill -9 the notifier mid-run and check nothing is lost (gateway must be up)"
 	@echo "  smoke          run the smoke scenario against \$$SERVICE_URL"
 	@echo "  baseline       run the baseline scenario"
@@ -30,10 +34,19 @@ example:
 
 service:
 	cd service && go build -o bin/notifier ./cmd/notifier
-	GATEWAY_URL=$(GATEWAY_URL) DB_PATH=service/data/notifier.db ./service/bin/notifier
+	GATEWAY_URL=$(GATEWAY_URL) DB_PATH=service/data/notifier.db AUTO_PROVISION_DEVICES=$(AUTO_PROVISION_DEVICES) ./service/bin/notifier
 
 test:
 	cd service && go test -race ./...
+
+check:
+	@cd service && unformatted="$$(gofmt -l .)" && if [ -n "$$unformatted" ]; then echo "gofmt needed:"; echo "$$unformatted"; exit 1; fi
+	cd service && go vet ./...
+	cd service && go test -race ./...
+
+bench:
+	cd service && go build -o bin/notifier ./cmd/notifier
+	$(PYTHON) service/scripts/bench.py $(SCENARIOS)
 
 crash-test:
 	cd service && go build -o bin/notifier ./cmd/notifier

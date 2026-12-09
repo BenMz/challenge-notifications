@@ -52,6 +52,10 @@ _Avoid_: Dead token, invalid token
 The end state of a **Delivery** whose **Device** was removed or moved to another **Recipient** before it was **Delivered**. Distinct from a **Delivery** ended by an **Expired device**.
 _Avoid_: Aborted, dropped, skipped
 
+**Failed**:
+The end state of a **Delivery** the push provider rejected permanently, because that particular push can never succeed (for example, it is too large). Later **Deliveries** to the same **Device** go ahead. Distinct from a provider refusing all pushes, which is retried until fixed.
+_Avoid_: Dropped, dead, errored
+
 **Auto-provisioned device**:
 A stand-in **Device** created for a **Recipient** who has none, so that load tests have something to deliver to. A **Recipient** gets either one, or a stable number between one and three. Not a real phone.
 _Avoid_: Fake device, default token

@@ -211,11 +211,11 @@ func testConfig(t *testing.T, gw *fakeGateway) app.Config {
 	cfg.PublicURL = "" // startService points it at the test server
 	cfg.DBPath = filepath.Join(t.TempDir(), "notifier.db")
 	cfg.AutoProvision = app.AutoProvisionOff
-	cfg.AttemptTimeout = 200 * time.Millisecond
-	cfg.BackoffBase = time.Millisecond
-	cfg.BackoffCapHigh = 5 * time.Millisecond
-	cfg.BackoffCapNormal = 5 * time.Millisecond
-	cfg.RetryAfterJitter = time.Millisecond
+	cfg.Delivery.AttemptTimeout = 200 * time.Millisecond
+	cfg.Delivery.BackoffBase = time.Millisecond
+	cfg.Delivery.BackoffCapHigh = 5 * time.Millisecond
+	cfg.Delivery.BackoffCapNormal = 5 * time.Millisecond
+	cfg.Delivery.RetryAfterJitter = time.Millisecond
 	cfg.Logger = nil // discard
 	return cfg
 }

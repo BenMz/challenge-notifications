@@ -25,18 +25,16 @@ const (
 )
 
 type Config struct {
-	GatewayURL         string
-	PublicURL          string // this service's address, for delivery callbacks
-	DBPath             string
-	GatewayConcurrency int
-	AutoProvision      AutoProvision
+	GatewayURL    string
+	PublicURL     string // this service's address, for delivery callbacks
+	DBPath        string
+	AutoProvision AutoProvision
 
-	AttemptTimeout   time.Duration // per push; keep above the gateway's worst-case latency
-	BackoffBase      time.Duration
-	BackoffCapHigh   time.Duration
-	BackoffCapNormal time.Duration
-	RetryAfterJitter time.Duration
-	LateAfter        time.Duration // a Delivery not Delivered by then is Late (reported, never abandoned)
+	// Delivery is handed to the engine whole, so no setting can be dropped
+	// on the way. The gateway client and the API read the few they share
+	// (AttemptTimeout, GatewayConcurrency, LateAfter) from here too.
+	// CallbackURL is derived from PublicURL.
+	Delivery delivery.Config
 
 	Logger *slog.Logger // nil discards logs
 }
@@ -44,17 +42,20 @@ type Config struct {
 // DefaultConfig holds the production defaults agreed in the design.
 func DefaultConfig() Config {
 	return Config{
-		GatewayURL:         "http://localhost:9000",
-		PublicURL:          "http://localhost:8080",
-		DBPath:             "./data/notifier.db",
-		GatewayConcurrency: 256,
-		AutoProvision:      AutoProvisionOne,
-		AttemptTimeout:     4500 * time.Millisecond, // just above the mock gateway's 4s worst case; see SUBMISSION.md
-		BackoffBase:        100 * time.Millisecond,
-		BackoffCapHigh:     2 * time.Second,
-		BackoffCapNormal:   10 * time.Second,
-		RetryAfterJitter:   100 * time.Millisecond,
-		LateAfter:          5 * time.Second,
+		GatewayURL:    "http://localhost:9000",
+		PublicURL:     "http://localhost:8080",
+		DBPath:        "./data/notifier.db",
+		AutoProvision: AutoProvisionOff, // real behaviour; `make service` turns on "one" for local harness runs
+		Delivery: delivery.Config{
+			GatewayConcurrency: 256,
+			AttemptTimeout:     4500 * time.Millisecond, // just above the mock gateway's 4s worst case; see SUBMISSION.md
+			BackoffBase:        100 * time.Millisecond,
+			BackoffCapHigh:     2 * time.Second,
+			BackoffCapNormal:   10 * time.Second,
+			RetryAfterJitter:   100 * time.Millisecond,
+			RetryAfterCap:      60 * time.Second,
+			LateAfter:          5 * time.Second,
+		},
 	}
 }
 
@@ -73,17 +74,10 @@ func New(cfg Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	gw := gateway.New(cfg.GatewayURL, cfg.AttemptTimeout, cfg.GatewayConcurrency)
-	engine := delivery.New(delivery.Config{
-		CallbackURL:        cfg.PublicURL + "/callbacks/delivery",
-		GatewayConcurrency: cfg.GatewayConcurrency,
-		BackoffBase:        cfg.BackoffBase,
-		BackoffCapHigh:     cfg.BackoffCapHigh,
-		BackoffCapNormal:   cfg.BackoffCapNormal,
-		RetryAfterJitter:   cfg.RetryAfterJitter,
-		LateAfter:          cfg.LateAfter,
-		AttemptTimeout:     cfg.AttemptTimeout,
-	}, st, gw, log)
+	dc := cfg.Delivery
+	dc.CallbackURL = cfg.PublicURL + "/callbacks/delivery"
+	gw := gateway.New(cfg.GatewayURL, dc.AttemptTimeout, dc.GatewayConcurrency)
+	engine := delivery.New(dc, st, gw, log)
 
 	// Resume whatever the previous process left unfinished.
 	tokens, interrupted, err := st.Recover(context.Background(), time.Now())
@@ -101,26 +95,25 @@ func New(cfg Config) (*App, error) {
 	return &App{
 		store:  st,
 		engine: engine,
-		api:    api.New(st, engine, provisioner(cfg.AutoProvision), cfg.LateAfter, log),
+		api:    api.New(st, engine, provisioner(cfg.AutoProvision), dc.LateAfter, log),
 	}, nil
 }
 
 func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) { a.api.ServeHTTP(w, r) }
 
-// Shutdown stops gracefully: /notify refuses new Events, in-flight Attempts
-// finish and are recorded, then the store closes. Whatever is still in flight
-// when ctx ends is abandoned and re-sent on restart.
+// Shutdown drains gracefully: /notify refuses new Events and in-flight
+// Attempts finish and are recorded. Whatever is still in flight when ctx ends
+// is abandoned and re-sent on restart. The store stays open, so callbacks and
+// lookups still work while the HTTP server finishes; call Close after the
+// server has stopped.
 func (a *App) Shutdown(ctx context.Context) error {
 	a.api.Drain()
-	err := a.engine.Drain(ctx)
-	if cerr := a.store.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return a.engine.Drain(ctx)
 }
 
-// Close stops abruptly, like a crash: in-flight Attempts are abandoned and
-// re-sent by the next instance (docs/adr/0001).
+// Close stops the engine (abruptly, if Shutdown wasn't called first: in-flight
+// Attempts are abandoned and re-sent by the next instance, docs/adr/0001) and
+// closes the store.
 func (a *App) Close() error {
 	a.engine.Stop()
 	return a.store.Close()
