@@ -4,12 +4,15 @@ PYTHON ?= python3
 GATEWAY_URL ?= http://localhost:9000
 SERVICE_URL ?= http://localhost:8080
 
-.PHONY: help gateway example smoke baseline burst adversarial reset health
+.PHONY: help gateway example service test crash-test smoke baseline burst adversarial reset health
 
 help:
 	@echo "Targets:"
 	@echo "  gateway        run the mock push gateway on :9000"
 	@echo "  example        run the example stub service on :8080 (replace with yours)"
+	@echo "  service        build and run the Go notifier on :8080"
+	@echo "  test           run the notifier's Go tests"
+	@echo "  crash-test     kill -9 the notifier mid-run and check nothing is lost (gateway must be up)"
 	@echo "  smoke          run the smoke scenario against \$$SERVICE_URL"
 	@echo "  baseline       run the baseline scenario"
 	@echo "  burst          run the burst scenario"
@@ -24,6 +27,17 @@ gateway:
 
 example:
 	$(PYTHON) example_solution/service.py
+
+service:
+	cd service && go build -o bin/notifier ./cmd/notifier
+	GATEWAY_URL=$(GATEWAY_URL) DB_PATH=service/data/notifier.db ./service/bin/notifier
+
+test:
+	cd service && go test -race ./...
+
+crash-test:
+	cd service && go build -o bin/notifier ./cmd/notifier
+	$(PYTHON) service/scripts/crash_test.py --gateway $(GATEWAY_URL)
 
 smoke:
 	$(PYTHON) eval/run.py smoke --target $(SERVICE_URL)

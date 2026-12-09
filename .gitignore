@@ -12,3 +12,18 @@ build/
 *.log
 .env
 .env.local
+
+# Personal notes
+LOG.md
+.codegraph/
+
+# Agent tooling (local only)
+.claude/
+skills-lock.json
+AGENTS.md
+docs/agents/
+.scratch/
+
+# Notifier build output and local database
+service/bin/
+service/data/
