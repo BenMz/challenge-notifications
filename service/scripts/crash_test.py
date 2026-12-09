@@ -6,7 +6,8 @@ time (so acceptance order is known), kill -9s the notifier mid-run, restarts it
 on the same database, then checks every Event that got a 2xx:
 
   missing     : accepted but never delivered to its (non-expired) Device  -> FAIL
-  out of order: a Device received a Recipient's Events out of order       -> FAIL
+  out of order: a Device received a Recipient's Events of one Priority
+                out of order (high may overtake normal, docs/adr/0005)   -> FAIL
   duplicates  : delivered more than once                                  -> reported
 
 Duplicates across a kill -9 are possible by design (docs/adr/0001): anything
@@ -81,6 +82,7 @@ def main():
     state = {"proc": start_notifier(args.binary, args.port, args.gateway, db_path, log_file)}
     accepted = []  # event_ids in acceptance order
     owner = {}     # event_id -> user
+    prio = {}      # event_id -> priority
     retries = 0
 
     def submit_all():
@@ -100,6 +102,7 @@ def main():
                 time.sleep(0.05)
             accepted.append(ev["event_id"])
             owner[ev["event_id"]] = user
+            prio[ev["event_id"]] = ev["priority"]
             time.sleep(1 / args.rps)
 
     submitter = threading.Thread(target=submit_all)
@@ -133,13 +136,13 @@ def main():
 
     duplicates = {e: len(v) for e, v in delivered.items() if len(v) > 1}
 
-    # Order: per Device, the received order of delivered Events must follow
-    # acceptance order.
+    # Order: per Device and Priority, the received order of delivered Events
+    # must follow acceptance order (high may overtake normal: docs/adr/0005).
     rank = {e: i for i, e in enumerate(accepted)}
     by_token = {}
     for e, hits in delivered.items():
         if e in rank:
-            by_token.setdefault(hits[0]["token"], []).append((hits[0]["received_at"], rank[e]))
+            by_token.setdefault((hits[0]["token"], prio[e]), []).append((hits[0]["received_at"], rank[e]))
     order_violations = 0
     for hits in by_token.values():
         ranks = [r for _, r in sorted(hits)]

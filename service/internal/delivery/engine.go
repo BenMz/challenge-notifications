@@ -96,11 +96,18 @@ func (e *Engine) Wake(token string) {
 	go e.work(token, wake)
 }
 
-// work drains one Device's pending Deliveries, oldest first, then exits.
+// work drains one Device's pending Deliveries, high Priority first and in
+// acceptance order within a Priority, then exits.
+//
+// Waits that belong to one Delivery (its backoff after a failure, or the hold
+// on an interrupted Attempt) end early when new work arrives, so a high
+// Priority Event accepted meanwhile is sent instead of waiting them out. A
+// 429 pauses the whole Device: the provider would refuse any push to it.
 func (e *Engine) work(token string, wake chan struct{}) {
 	defer e.wg.Done()
-	var lastID int64 // Delivery being retried, and how many times it has failed
-	var failures int
+	failures := map[int64]int{}        // Delivery ID -> failed Attempts so far
+	notBefore := map[int64]time.Time{} // Delivery ID -> earliest next Attempt
+	var storeFailures int
 	for {
 		if e.drain.Err() != nil {
 			return
@@ -108,41 +115,49 @@ func (e *Engine) work(token string, wake chan struct{}) {
 		d, ok, err := e.store.NextPending(e.ctx, token)
 		if err != nil {
 			e.log.Error("load next delivery", "device", token, "err", err)
-			e.sleep(e.backoff("normal", failures))
-			failures++
+			e.sleep(e.backoff("normal", storeFailures))
+			storeFailures++
 			continue
 		}
+		storeFailures = 0
 		if !ok {
 			if e.retire(token, wake) {
 				return
 			}
 			continue
 		}
-		if hold := time.Until(d.InterruptedAt.Add(e.cfg.AttemptTimeout)); !d.InterruptedAt.IsZero() && hold > 0 {
-			e.log.Info("holding interrupted delivery for a possible late confirmation",
-				"event_id", d.EventID, "device", d.Token, "hold_ms", hold.Milliseconds())
-			e.sleep(hold)
-			continue // reload: the callback may have marked it Delivered
+		until := notBefore[d.ID]
+		if !d.InterruptedAt.IsZero() {
+			if hold := d.InterruptedAt.Add(e.cfg.AttemptTimeout); hold.After(until) {
+				e.log.Info("holding interrupted delivery for a possible late confirmation",
+					"event_id", d.EventID, "device", d.Token, "hold_ms", time.Until(hold).Milliseconds())
+				until = hold
+			}
 		}
-		if d.ID != lastID {
-			lastID, failures = d.ID, 0
+		if wait := time.Until(until); wait > 0 {
+			e.sleepUnlessWoken(wait, wake)
+			continue // reload: a high Priority Event may have arrived, or a callback confirmed this one
 		}
 		out, ok := e.deliver(d)
 		if !ok {
 			return
 		}
 		log := e.log.With("event_id", d.EventID, "device", d.Token, "priority", d.Priority,
-			"attempt", failures+1, "outcome", out.Kind.String(), "http_status", out.Status)
+			"attempt", failures[d.ID]+1, "outcome", out.Kind.String(), "http_status", out.Status)
 		switch out.Kind {
 		case gateway.Accepted:
 			latency := time.Since(d.AcceptedAt)
 			log.Info("delivered", "latency_ms", latency.Milliseconds(), "late", latency > e.cfg.LateAfter)
+			delete(failures, d.ID)
+			delete(notBefore, d.ID)
 			continue
 		case gateway.Expired:
 			log.Warn("device expired; its pending deliveries are ended")
 			continue
 		case gateway.Rejected:
 			log.Error("push rejected permanently; delivery failed", "err", errString(out.Err))
+			delete(failures, d.ID)
+			delete(notBefore, d.ID)
 			continue
 		case gateway.RateLimited:
 			asked := out.RetryAfter
@@ -155,15 +170,15 @@ func (e *Engine) work(token string, wake chan struct{}) {
 			log.Info("rate limited; retrying", "wait_ms", wait.Milliseconds())
 			e.sleep(wait)
 		default:
-			wait := e.backoff(d.Priority, failures)
+			wait := e.backoff(d.Priority, failures[d.ID])
 			level := slog.LevelInfo
 			if out.Status == http.StatusUnauthorized || out.Status == http.StatusForbidden {
 				level = slog.LevelError // needs an operator: fix the gateway credentials
 			}
 			log.Log(e.ctx, level, "attempt failed; retrying", "wait_ms", wait.Milliseconds(), "err", errString(out.Err))
-			e.sleep(wait)
+			notBefore[d.ID] = time.Now().Add(wait)
 		}
-		failures++
+		failures[d.ID]++
 	}
 }
 
@@ -192,6 +207,18 @@ func jitter(upTo time.Duration) time.Duration {
 		return 0
 	}
 	return rand.N(upTo)
+}
+
+// sleepUnlessWoken waits d, returning early if new work arrives for the
+// Device or the engine is stopping.
+func (e *Engine) sleepUnlessWoken(d time.Duration, wake chan struct{}) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-wake:
+	case <-e.drain.Done():
+	}
 }
 
 // sleep waits d, returning early if the engine is stopping.

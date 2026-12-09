@@ -75,6 +75,10 @@ func (a *API) metrics(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not compute metrics"})
 		return
 	}
+	byPriority := map[string]any{}
+	for p, l := range m.ByPriority {
+		byPriority[p] = map[string]any{"p50": l.P50.Milliseconds(), "p95": l.P95.Milliseconds(), "p99": l.P99.Milliseconds()}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"events_accepted":           m.EventsAccepted,
 		"events_without_deliveries": m.EventsWithoutDeliveries,
@@ -85,6 +89,7 @@ func (a *API) metrics(w http.ResponseWriter, r *http.Request) {
 		"latency_ms": map[string]any{
 			"p50": m.P50.Milliseconds(), "p95": m.P95.Milliseconds(), "p99": m.P99.Milliseconds(),
 		},
+		"latency_ms_by_priority": byPriority,
 	})
 }
 

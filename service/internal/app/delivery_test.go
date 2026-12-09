@@ -124,7 +124,7 @@ func TestRecipientOrderHoldsWhileEarlierEventIsRetried(t *testing.T) {
 	)
 
 	svc.notify(event("evt_1", "user_42", "normal"))
-	svc.notify(event("evt_2", "user_42", "high")) // Priority never reorders a Recipient's own Events
+	svc.notify(event("evt_2", "user_42", "normal"))
 	svc.notify(event("evt_3", "user_42", "normal"))
 
 	gw.WaitAccepted(3)

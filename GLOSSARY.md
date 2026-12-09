@@ -15,7 +15,7 @@ The user an **Event** is addressed to. A **Recipient** is reached through their 
 _Avoid_: User (when talking about delivery), target
 
 **Priority**:
-How urgent an **Event** is: `high` (e.g. a fall) or `normal`. **Priority** decides which **Recipients** are served first. It never reorders one **Recipient**'s own **Events**.
+How urgent an **Event** is: `high` (e.g. a fall) or `normal`. A `high` **Event** goes before `normal` ones, both across **Recipients** and within one **Recipient**'s own **Events**.
 _Avoid_: Severity, urgency level
 
 ### Delivery
@@ -41,7 +41,7 @@ A **Delivery** that is not yet **Delivered** five seconds after its **Event** wa
 _Avoid_: Timed out, failed, overdue
 
 **Recipient order**:
-The order in which a **Recipient**'s **Events** were accepted. Each **Device** of that **Recipient** receives them in this order, regardless of **Priority**: a later **Event**'s **Delivery** to a **Device** waits only for earlier **Deliveries** to that same **Device**.
+The order in which a **Recipient**'s **Events** were accepted. Each **Device** of that **Recipient** receives the **Events** of one **Priority** in this order; a `high` **Event** may overtake earlier `normal` ones. A later **Event**'s **Delivery** to a **Device** waits only for earlier **Deliveries** of the same **Priority** to that same **Device**.
 _Avoid_: FIFO, sequence
 
 **Expired device**:

@@ -95,12 +95,22 @@ type Metrics struct {
 	Late                    int            // Deliveries not Delivered within lateAfter of acceptance
 	// Acceptance-to-Delivered latency over all Delivered Deliveries.
 	P50, P95, P99 time.Duration
+	// The same, per Priority ("high", "normal"); a Priority with no
+	// Delivered Deliveries is absent.
+	ByPriority map[string]Latency
+}
+
+// Latency is a set of nearest-rank percentiles.
+type Latency struct{ P50, P95, P99 time.Duration }
+
+func latencyOf(sorted []time.Duration) Latency {
+	return Latency{percentile(sorted, 0.50), percentile(sorted, 0.95), percentile(sorted, 0.99)}
 }
 
 // Metrics computes a snapshot. A Delivery is Late if it was Delivered more
 // than lateAfter after its Event was accepted, or is still pending past that.
 func (s *Store) Metrics(ctx context.Context, now time.Time, lateAfter time.Duration) (Metrics, error) {
-	m := Metrics{Deliveries: map[string]int{}, Attempts: map[string]int{}}
+	m := Metrics{Deliveries: map[string]int{}, Attempts: map[string]int{}, ByPriority: map[string]Latency{}}
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&m.EventsAccepted); err != nil {
 		return m, err
 	}
@@ -119,7 +129,7 @@ func (s *Store) Metrics(ctx context.Context, now time.Time, lateAfter time.Durat
 	}
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT d.state, d.delivered_at, e.accepted_at
+		SELECT d.state, d.delivered_at, e.accepted_at, e.priority
 		FROM deliveries d JOIN events e ON e.event_id = d.event_id
 		WHERE d.state IN (?, ?)`, StateDelivered, StatePending)
 	if err != nil {
@@ -127,11 +137,12 @@ func (s *Store) Metrics(ctx context.Context, now time.Time, lateAfter time.Durat
 	}
 	defer rows.Close()
 	var latencies []time.Duration
+	byPriority := map[string][]time.Duration{}
 	for rows.Next() {
-		var state string
+		var state, priority string
 		var delivered sql.NullInt64
 		var accepted int64
-		if err := rows.Scan(&state, &delivered, &accepted); err != nil {
+		if err := rows.Scan(&state, &delivered, &accepted, &priority); err != nil {
 			return m, err
 		}
 		if state == StatePending {
@@ -142,6 +153,7 @@ func (s *Store) Metrics(ctx context.Context, now time.Time, lateAfter time.Durat
 		}
 		lat := time.Duration(delivered.Int64-accepted) * time.Millisecond
 		latencies = append(latencies, lat)
+		byPriority[priority] = append(byPriority[priority], lat)
 		if lat > lateAfter {
 			m.Late++
 		}
@@ -150,7 +162,12 @@ func (s *Store) Metrics(ctx context.Context, now time.Time, lateAfter time.Durat
 		return m, err
 	}
 	slices.Sort(latencies)
-	m.P50, m.P95, m.P99 = percentile(latencies, 0.50), percentile(latencies, 0.95), percentile(latencies, 0.99)
+	all := latencyOf(latencies)
+	m.P50, m.P95, m.P99 = all.P50, all.P95, all.P99
+	for p, lat := range byPriority {
+		slices.Sort(lat)
+		m.ByPriority[p] = latencyOf(lat)
+	}
 	return m, nil
 }
 

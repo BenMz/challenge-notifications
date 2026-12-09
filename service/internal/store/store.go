@@ -324,7 +324,9 @@ func endPending(ctx context.Context, tx *sql.Tx, token, state string, now time.T
 	return err
 }
 
-// NextPending returns the oldest pending Delivery for a Device, in Recipient order.
+// NextPending returns the next pending Delivery for a Device: the oldest high
+// Priority one, else the oldest normal one. Order holds within each Priority
+// (docs/adr/0005).
 func (s *Store) NextPending(ctx context.Context, token string) (Delivery, bool, error) {
 	var d Delivery
 	var accepted int64
@@ -338,7 +340,7 @@ func (s *Store) NextPending(ctx context.Context, token string) (Delivery, bool, 
 		JOIN events e ON e.event_id = d.event_id
 		LEFT JOIN devices dev ON dev.token = d.token
 		WHERE d.token = ? AND d.state = ?
-		ORDER BY d.id LIMIT 1`, OutcomeInterrupted, token, StatePending).
+		ORDER BY e.priority = 'high' DESC, d.id LIMIT 1`, OutcomeInterrupted, token, StatePending).
 		Scan(&d.ID, &d.EventID, &d.Token, &d.Platform, &d.Priority, &d.Title, &d.Body, &accepted, &interrupted,
 			&d.Registration)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -110,3 +110,26 @@ func TestEventsWithNoDevicesAreCountedInMetrics(t *testing.T) {
 		t.Fatalf("events_without_deliveries = %v, want 2", m["events_without_deliveries"])
 	}
 }
+
+func TestMetricsSplitLatencyByPriority(t *testing.T) {
+	gw := newFakeGateway(t)
+	svc := startService(t, testConfig(t, gw))
+	svc.registerDevice("user_slow", "tok_slow")
+	svc.registerDevice("user_fast", "tok_fast")
+	gw.Script("tok_slow", reply{status: http.StatusAccepted, hang: 150 * time.Millisecond})
+
+	svc.notify(event("evt_ping", "user_slow", "normal"))
+	svc.notify(event("evt_fall", "user_fast", "high"))
+	gw.WaitAccepted(2)
+
+	_, m := svc.do("GET", "/metrics", nil)
+	by, _ := m["latency_ms_by_priority"].(map[string]any)
+	high, _ := by["high"].(map[string]any)
+	normal, _ := by["normal"].(map[string]any)
+	if high == nil || normal == nil {
+		t.Fatalf("latency_ms_by_priority = %v, want high and normal", m["latency_ms_by_priority"])
+	}
+	if h, n := high["p95"].(float64), normal["p95"].(float64); h >= n || n < 150 {
+		t.Fatalf("p95 high %vms, normal %vms: want high below normal, normal >= 150ms", h, n)
+	}
+}

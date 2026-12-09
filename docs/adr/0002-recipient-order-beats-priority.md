@@ -1,5 +1,7 @@
 # Recipient order beats Priority within a Recipient
 
+Status: superseded by [0005](0005-priority-overtakes-within-a-recipient.md).
+
 README requirement 3 (per-recipient ordering) and requirement 6 (high priority bypasses the backlog) conflict when a **Recipient** has a `normal` **Event** pending and a `high` one arrives. **Recipient order** is kept: the `high` **Event** waits for that **Recipient**'s earlier **Events**, and **Priority** only decides which **Recipients** are served first across the service. A fall therefore never queues behind other users' backlog, only behind its own **Recipient**'s earlier **Events**, which are few.
 
 ## Considered Options
