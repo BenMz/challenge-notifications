@@ -218,6 +218,13 @@ func (s *Store) AcceptEvent(ctx context.Context, ev Event, defaults []Device) (A
 		}
 		devices = append(devices, d)
 	}
+	// A read that fails partway ends the loop early; without this check the
+	// Event would commit with Deliveries missing, and a retried /notify is a
+	// Duplicate, so they would never be created.
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return AcceptResult{}, err
+	}
 	rows.Close()
 
 	out := AcceptResult{}
