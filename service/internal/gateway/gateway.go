@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"time"
@@ -36,6 +37,12 @@ type Outcome struct {
 	Status     int           // HTTP status, 0 if none
 	RetryAfter time.Duration // set for RateLimited
 	Err        error
+	// MaybeLanded is set for a network error after the request may have
+	// reached the gateway (a reset or a closed connection, not a failed
+	// dial): the push may have been accepted, so retrying at once could
+	// duplicate it. SentAt is when the request was sent.
+	MaybeLanded bool
+	SentAt      time.Time
 }
 
 // Push is one notification to one device.
@@ -80,12 +87,15 @@ func (c *Client) Send(ctx context.Context, p Push) Outcome {
 	}
 	req.Header.Set("Content-Type", "application/json")
 
+	sent := time.Now()
 	resp, err := c.http.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return Outcome{Kind: Timeout, Err: err}
 		}
-		return Outcome{Kind: Transient, Err: err}
+		var op *net.OpError
+		neverSent := errors.As(err, &op) && op.Op == "dial"
+		return Outcome{Kind: Transient, Err: err, MaybeLanded: !neverSent, SentAt: sent}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)

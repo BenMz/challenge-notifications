@@ -105,7 +105,9 @@ func run() error {
 	// recorded meanwhile); only then close the store. Anything left in flight
 	// is re-sent on restart.
 	log.Info("shutting down")
-	drainCtx, drainDone := context.WithTimeout(context.Background(), 5*time.Second)
+	// The drain must outlast an Attempt that just started, or a graceful
+	// stop cuts it off and it is re-sent on restart (a duplicate if it landed).
+	drainCtx, drainDone := context.WithTimeout(context.Background(), cfg.Delivery.AttemptTimeout+time.Second)
 	defer drainDone()
 	if err := a.Shutdown(drainCtx); err != nil {
 		log.Warn("in-flight attempts abandoned; they will be re-sent on restart", "err", err)

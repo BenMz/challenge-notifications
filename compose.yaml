@@ -1,0 +1,37 @@
+# Mock gateway + notifier. Run the eval from the host against them:
+#   docker compose up --build -d
+#   make smoke            (or baseline / burst)
+#   FAIL_5XX_RATE=0.3 DROP_RATE=0.1 docker compose up -d gateway && make adversarial
+# If :9000 is taken on the host: GATEWAY_PORT=9100 docker compose up ... and
+# GATEWAY_URL=http://localhost:9100 make smoke.
+services:
+  gateway:
+    image: python:3.12-slim
+    command: ["python", "-u", "/app/server.py"]
+    volumes:
+      - ./mock_gateway:/app:ro
+    environment:
+      FAIL_5XX_RATE: ${FAIL_5XX_RATE:-0.05}
+      DROP_RATE: ${DROP_RATE:-0.01}
+    ports:
+      - "${GATEWAY_PORT:-9000}:9000"
+
+  notifier:
+    build: ./service
+    depends_on:
+      - gateway
+    environment:
+      GATEWAY_URL: http://gateway:9000
+      # How the gateway reaches the notifier for delivery callbacks, inside the compose network.
+      PUBLIC_URL: http://notifier:8080
+      # The eval never registers devices; give each user a stand-in one (see SUBMISSION.md).
+      AUTO_PROVISION_DEVICES: one
+    volumes:
+      - notifier-data:/data
+    ports:
+      - "8080:8080"
+    # Graceful drain waits ATTEMPT_TIMEOUT + 1s; leave room before SIGKILL.
+    stop_grace_period: 15s
+
+volumes:
+  notifier-data:

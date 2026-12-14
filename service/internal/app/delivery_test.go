@@ -1,6 +1,7 @@
 package app_test
 
 import (
+	"net"
 	"net/http"
 	"slices"
 	"sync"
@@ -168,5 +169,49 @@ func TestDeliveryConfirmedByCallbackIsNotResent(t *testing.T) {
 
 	if got := gw.AcceptedFor("tok_phone"); !slices.Equal(got, []string{"evt_1"}) {
 		t.Fatalf("device received %v, want [evt_1] exactly once", got)
+	}
+}
+
+// A connection reset after the gateway accepted the push looks like any
+// network error, but the push may have landed. Retrying at once would send it
+// twice; waiting out the Attempt timeout lets the callback confirm it first.
+func TestPushAcceptedBeforeAConnectionResetIsNotResent(t *testing.T) {
+	gw := newFakeGateway(t)
+	svc := startService(t, testConfig(t, gw))
+	svc.registerDevice("user_42", "tok_phone")
+	gw.Script("tok_phone", reply{acceptReset: true})
+
+	svc.notify(event("evt_1", "user_42", "high"))
+	gw.WaitAccepted(1)
+	time.Sleep(500 * time.Millisecond) // past the attempt timeout and any retry
+
+	if got := gw.AcceptedFor("tok_phone"); !slices.Equal(got, []string{"evt_1"}) {
+		t.Fatalf("device received %v, want [evt_1] exactly once", got)
+	}
+}
+
+// When the connection cannot even be opened, the push never left: retry on
+// the normal backoff, not after a whole Attempt timeout.
+func TestPushThatCouldNotConnectIsRetriedWithoutWaitingOutTheTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close() // nothing listens here yet: every dial is refused
+
+	cfg := testConfig(t, newFakeGateway(t))
+	cfg.GatewayURL = "http://" + addr
+	cfg.Delivery.AttemptTimeout = 5 * time.Second
+	svc := startService(t, cfg)
+	svc.registerDevice("user_42", "tok_phone")
+	svc.notify(event("evt_1", "user_42", "high"))
+	time.Sleep(100 * time.Millisecond) // several refused dials
+
+	gw := newFakeGatewayAt(t, addr)
+	up := time.Now()
+	gw.WaitAccepted(1)
+	if waited := time.Since(up); waited > time.Second {
+		t.Fatalf("delivered %v after the gateway came up, want well under the 5s timeout", waited)
 	}
 }

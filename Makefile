@@ -14,7 +14,7 @@ help:
 	@echo "  example        run the example stub service on :8080 (replace with yours)"
 	@echo "  service        build and run the Go notifier on :8080"
 	@echo "  test           run the notifier's Go tests"
-	@echo "  check          gofmt, go vet, race tests (what CI runs)"
+	@echo "  check          gofmt, go vet, race tests"
 	@echo "  bench          run every eval scenario with its own gateway and notifier; one table incl. /metrics"
 	@echo "  crash-test     kill -9 the notifier mid-run and check nothing is lost (gateway must be up)"
 	@echo "  smoke          run the smoke scenario against \$$SERVICE_URL"

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -40,6 +41,10 @@ type reply struct {
 	// landAfter: like the real mock gateway, the push is accepted (and the
 	// callback fired) after this delay even if the service has hung up.
 	landAfter time.Duration
+	// acceptReset: the gateway accepts the push, then the connection is
+	// reset before the response is sent; the callback follows 50ms later,
+	// like the real gateway's callback delay.
+	acceptReset bool
 }
 
 // fakeGateway is the push gateway at the system boundary. Each token gets a
@@ -61,6 +66,24 @@ func newFakeGateway(t *testing.T) *fakeGateway {
 	g := &fakeGateway{t: t, script: map[string][]reply{}, dflt: reply{status: http.StatusAccepted},
 		notify: make(chan struct{}, 1)}
 	g.srv = httptest.NewServer(http.HandlerFunc(g.handle))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+// newFakeGatewayAt starts a fake gateway on addr (host:port), for tests where
+// the gateway comes up after the service is already sending to that address.
+func newFakeGatewayAt(t *testing.T, addr string) *fakeGateway {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("listen %s: %v", addr, err)
+	}
+	g := &fakeGateway{t: t, script: map[string][]reply{}, dflt: reply{status: http.StatusAccepted},
+		notify: make(chan struct{}, 1)}
+	g.srv = httptest.NewUnstartedServer(http.HandlerFunc(g.handle))
+	g.srv.Listener.Close()
+	g.srv.Listener = ln
+	g.srv.Start()
 	t.Cleanup(g.srv.Close)
 	return g
 }
@@ -101,6 +124,23 @@ func (g *fakeGateway) handle(w http.ResponseWriter, r *http.Request) {
 		g.accept(p)
 		_ = g.postCallback(p) // fire-and-forget, like the real gateway
 		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	if rep.acceptReset {
+		g.accept(p)
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			_ = g.postCallback(p)
+		}()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			g.t.Errorf("hijack: %v", err)
+			return
+		}
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0) // close with RST, not FIN
+		}
+		conn.Close()
 		return
 	}
 	if rep.acceptLost {

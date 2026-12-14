@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"slices"
@@ -127,6 +128,39 @@ func TestPushLostDuringACrashIsResentAfterItsTimeout(t *testing.T) {
 	startBehind(t, pub, cfg)
 
 	gw.WaitAccepted(1)
+	if got := gw.AcceptedFor("tok_phone"); !slices.Equal(got, []string{"evt_1"}) {
+		t.Fatalf("device received %v, want [evt_1]", got)
+	}
+}
+
+// A wall clock that steps back after a crash makes the interrupted Attempt's
+// stored start time look like it is in the future. The hold must still last
+// at most one Attempt timeout, not until the clock catches up.
+func TestInterruptedHoldIsBoundedWhenTheClockStepsBack(t *testing.T) {
+	gw := newFakeGateway(t)
+	cfg := testConfig(t, gw)
+	cfg.Delivery.AttemptTimeout = time.Second
+	first := startService(t, cfg)
+	first.registerDevice("user_42", "tok_phone")
+	gw.Script("tok_phone", reply{status: http.StatusAccepted, hang: time.Minute}) // dropped
+
+	first.notify(event("evt_1", "user_42", "high"))
+	waitUntil(t, func() bool { return len(gw.Seen()) == 1 })
+	first.crash()
+
+	db, err := sql.Open("sqlite", cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As seen by a clock that is now an hour behind.
+	if _, err := db.Exec(`UPDATE attempts SET started_at = started_at + ? WHERE outcome IS NULL`,
+		time.Hour.Milliseconds()); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	startService(t, cfg)
+	gw.WaitAccepted(1) // fails after 10s if the hold waits for the clock
 	if got := gw.AcceptedFor("tok_phone"); !slices.Equal(got, []string{"evt_1"}) {
 		t.Fatalf("device received %v, want [evt_1]", got)
 	}

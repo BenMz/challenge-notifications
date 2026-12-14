@@ -126,15 +126,19 @@ func (e *Engine) work(token string, wake chan struct{}) {
 			}
 			continue
 		}
-		until := notBefore[d.ID]
-		if !d.InterruptedAt.IsZero() {
-			if hold := d.InterruptedAt.Add(e.cfg.AttemptTimeout); hold.After(until) {
-				e.log.Info("holding interrupted delivery for a possible late confirmation",
-					"event_id", d.EventID, "device", d.Token, "hold_ms", time.Until(hold).Milliseconds())
-				until = hold
+		if _, set := notBefore[d.ID]; !set && !d.InterruptedAt.IsZero() {
+			// Computed once and remembered: the start time is a stored wall-clock
+			// time, so a clock that stepped back would stretch the hold, and it
+			// never needs to exceed one timeout from now.
+			hold := d.InterruptedAt.Add(e.cfg.AttemptTimeout)
+			if latest := time.Now().Add(e.cfg.AttemptTimeout); hold.After(latest) {
+				hold = latest
 			}
+			e.log.Info("holding interrupted delivery for a possible late confirmation",
+				"event_id", d.EventID, "device", d.Token, "hold_ms", time.Until(hold).Milliseconds())
+			notBefore[d.ID] = hold
 		}
-		if wait := time.Until(until); wait > 0 {
+		if wait := time.Until(notBefore[d.ID]); wait > 0 {
 			e.sleepUnlessWoken(wait, wake)
 			continue // reload: a high Priority Event may have arrived, or a callback confirmed this one
 		}
@@ -171,6 +175,11 @@ func (e *Engine) work(token string, wake chan struct{}) {
 			e.sleep(wait)
 		default:
 			wait := e.backoff(d.Priority, failures[d.ID])
+			if out.MaybeLanded {
+				// Like a timeout: the push may have landed, so give the gateway's
+				// callback until the Attempt would have timed out to confirm it.
+				wait = max(wait, time.Until(out.SentAt.Add(e.cfg.AttemptTimeout)))
+			}
 			level := slog.LevelInfo
 			if out.Status == http.StatusUnauthorized || out.Status == http.StatusForbidden {
 				level = slog.LevelError // needs an operator: fix the gateway credentials
@@ -183,6 +192,10 @@ func (e *Engine) work(token string, wake chan struct{}) {
 }
 
 // backoff is full jitter: a random wait up to base*2^failures, capped by Priority.
+// The randomness spreads out retries from Devices that failed together (a
+// gateway outage), so they don't hit the gateway in lockstep. A near-zero wait
+// is safe: failures where the push may have landed wait out the Attempt
+// timeout instead (docs/adr/0001).
 func (e *Engine) backoff(priority string, failures int) time.Duration {
 	limit := e.cfg.BackoffCapNormal
 	if priority == "high" {
