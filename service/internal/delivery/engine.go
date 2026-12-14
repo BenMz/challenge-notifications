@@ -115,7 +115,7 @@ func (e *Engine) work(token string, wake chan struct{}) {
 		d, ok, err := e.store.NextPending(e.ctx, token)
 		if err != nil {
 			e.log.Error("load next delivery", "device", token, "err", err)
-			e.sleep(e.backoff("normal", storeFailures))
+			e.sleep(e.backoff("normal", storeFailures), nil)
 			storeFailures++
 			continue
 		}
@@ -139,7 +139,7 @@ func (e *Engine) work(token string, wake chan struct{}) {
 			notBefore[d.ID] = hold
 		}
 		if wait := time.Until(notBefore[d.ID]); wait > 0 {
-			e.sleepUnlessWoken(wait, wake)
+			e.sleep(wait, wake)
 			continue // reload: a high Priority Event may have arrived, or a callback confirmed this one
 		}
 		out, ok := e.deliver(d)
@@ -172,7 +172,7 @@ func (e *Engine) work(token string, wake chan struct{}) {
 			}
 			wait := asked + jitter(e.cfg.RetryAfterJitter)
 			log.Info("rate limited; retrying", "wait_ms", wait.Milliseconds())
-			e.sleep(wait)
+			e.sleep(wait, nil) // a 429 pauses the whole Device, new work included
 		default:
 			wait := e.backoff(d.Priority, failures[d.ID])
 			if out.MaybeLanded {
@@ -222,24 +222,14 @@ func jitter(upTo time.Duration) time.Duration {
 	return rand.N(upTo)
 }
 
-// sleepUnlessWoken waits d, returning early if new work arrives for the
-// Device or the engine is stopping.
-func (e *Engine) sleepUnlessWoken(d time.Duration, wake chan struct{}) {
+// sleep waits d, returning early if the engine is stopping or, unless wake
+// is nil (a nil channel never receives), if new work arrives for the Device.
+func (e *Engine) sleep(d time.Duration, wake chan struct{}) {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-t.C:
 	case <-wake:
-	case <-e.drain.Done():
-	}
-}
-
-// sleep waits d, returning early if the engine is stopping.
-func (e *Engine) sleep(d time.Duration) {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
 	case <-e.drain.Done():
 	}
 }
@@ -279,10 +269,7 @@ func (e *Engine) deliver(d store.Delivery) (out gateway.Outcome, ok bool) {
 	if e.ctx.Err() != nil {
 		return out, false // stopping abruptly: leave the Attempt in flight, it is re-sent on restart
 	}
-	res := store.AttemptResult{HTTPStatus: out.Status, RetryAfter: out.RetryAfter}
-	if out.Err != nil {
-		res.Err = out.Err.Error()
-	}
+	res := store.AttemptResult{HTTPStatus: out.Status, RetryAfter: out.RetryAfter, Err: errString(out.Err)}
 	switch out.Kind {
 	case gateway.Accepted:
 		res.Outcome = store.OutcomeDelivered

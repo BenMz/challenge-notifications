@@ -94,7 +94,7 @@ type Metrics struct {
 	Attempts                map[string]int // by outcome; "in_flight" for unfinished
 	Late                    int            // Deliveries not Delivered within lateAfter of acceptance
 	// Acceptance-to-Delivered latency over all Delivered Deliveries.
-	P50, P95, P99 time.Duration
+	Latency Latency
 	// The same, per Priority ("high", "normal"); a Priority with no
 	// Delivered Deliveries is absent.
 	ByPriority map[string]Latency
@@ -162,8 +162,7 @@ func (s *Store) Metrics(ctx context.Context, now time.Time, lateAfter time.Durat
 		return m, err
 	}
 	slices.Sort(latencies)
-	all := latencyOf(latencies)
-	m.P50, m.P95, m.P99 = all.P50, all.P95, all.P99
+	m.Latency = latencyOf(latencies)
 	for p, lat := range byPriority {
 		slices.Sort(lat)
 		m.ByPriority[p] = latencyOf(lat)

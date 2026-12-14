@@ -7,17 +7,17 @@ import (
 	"github.com/benmz/challenge-notifications/service/internal/store"
 )
 
-// check event by event_id X?".
+// check event by event_id".
 func (a *API) eventHistory(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("event_id")
 	h, found, err := a.store.History(r.Context(), id)
 	if err != nil {
 		a.log.Error("load history", "event_id", id, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not load event"})
+		writeError(w, http.StatusInternalServerError, "could not load event")
 		return
 	}
 	if !found {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no such event"})
+		writeError(w, http.StatusNotFound, "no such event")
 		return
 	}
 	now := time.Now()
@@ -72,12 +72,12 @@ func (a *API) metrics(w http.ResponseWriter, r *http.Request) {
 	m, err := a.store.Metrics(r.Context(), time.Now(), a.lateAfter)
 	if err != nil {
 		a.log.Error("compute metrics", "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not compute metrics"})
+		writeError(w, http.StatusInternalServerError, "could not compute metrics")
 		return
 	}
 	byPriority := map[string]any{}
 	for p, l := range m.ByPriority {
-		byPriority[p] = map[string]any{"p50": l.P50.Milliseconds(), "p95": l.P95.Milliseconds(), "p99": l.P99.Milliseconds()}
+		byPriority[p] = latencyJSON(l)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"events_accepted":           m.EventsAccepted,
@@ -86,11 +86,13 @@ func (a *API) metrics(w http.ResponseWriter, r *http.Request) {
 		"attempts":                  m.Attempts,
 		"late":                      m.Late,
 		"late_after_ms":             a.lateAfter.Milliseconds(),
-		"latency_ms": map[string]any{
-			"p50": m.P50.Milliseconds(), "p95": m.P95.Milliseconds(), "p99": m.P99.Milliseconds(),
-		},
-		"latency_ms_by_priority": byPriority,
+		"latency_ms":                latencyJSON(m.Latency),
+		"latency_ms_by_priority":    byPriority,
 	})
+}
+
+func latencyJSON(l store.Latency) map[string]any {
+	return map[string]any{"p50": l.P50.Milliseconds(), "p95": l.P95.Milliseconds(), "p99": l.P99.Milliseconds()}
 }
 
 func timeOrNil(t time.Time) any {

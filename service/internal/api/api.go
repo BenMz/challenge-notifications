@@ -81,7 +81,7 @@ func (r notifyRequest) validate() string {
 func (a *API) notify(w http.ResponseWriter, r *http.Request) {
 	if a.draining.Load() {
 		w.Header().Set("Retry-After", "1")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "shutting down, retry"})
+		writeError(w, http.StatusServiceUnavailable, "shutting down, retry")
 		return
 	}
 	var req notifyRequest
@@ -89,7 +89,7 @@ func (a *API) notify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if msg := req.validate(); msg != "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": msg})
+		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
 	ev := store.Event{
@@ -103,7 +103,7 @@ func (a *API) notify(w http.ResponseWriter, r *http.Request) {
 	res, err := a.store.AcceptEvent(r.Context(), ev, defaults)
 	if err != nil {
 		a.log.Error("accept event", "event_id", ev.ID, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not accept event"})
+		writeError(w, http.StatusInternalServerError, "could not accept event")
 		return
 	}
 	if res.Duplicate {
@@ -133,44 +133,50 @@ type deviceRequest struct {
 	Platform string `json:"platform"`
 }
 
+var validPlatforms = map[string]bool{"ios": true, "android": true, "web": true}
+
+// validate returns a reason the request cannot be accepted, or "".
+func (r deviceRequest) validate() string {
+	switch {
+	case r.Token == "":
+		return "token is required"
+	case r.UserID == "":
+		return "user_id is required"
+	case !validPlatforms[r.Platform]:
+		return `platform must be "ios", "android" or "web"`
+	}
+	return ""
+}
+
 func (a *API) registerDevice(w http.ResponseWriter, r *http.Request) {
 	var req deviceRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	switch {
-	case req.Token == "":
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "token is required"})
-		return
-	case req.UserID == "":
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "user_id is required"})
-		return
-	case !validPlatforms[req.Platform]:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": `platform must be "ios", "android" or "web"`})
+	if msg := req.validate(); msg != "" {
+		writeError(w, http.StatusBadRequest, msg)
 		return
 	}
 	err := a.store.RegisterDevice(r.Context(),
 		store.Device{Token: req.Token, UserID: req.UserID, Platform: req.Platform}, time.Now())
 	if err != nil {
 		a.log.Error("register device", "device", req.Token, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not register device"})
+		writeError(w, http.StatusInternalServerError, "could not register device")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"token": req.Token})
 }
-
-var validPlatforms = map[string]bool{"ios": true, "android": true, "web": true}
 
 func (a *API) removeDevice(w http.ResponseWriter, r *http.Request) {
 	token := r.PathValue("token")
 	found, err := a.store.RemoveDevice(r.Context(), token, time.Now())
 	if err != nil {
 		a.log.Error("remove device", "device", token, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not remove device"})
+		writeError(w, http.StatusInternalServerError, "could not remove device")
 		return
 	}
 	if !found {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "no such device"})
+		writeError(w, http.StatusNotFound, "no such device")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "removed": true})
@@ -189,7 +195,7 @@ func (a *API) confirmDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.EventID == "" || req.DeviceToken == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "event_id and device_token are required"})
+		writeError(w, http.StatusBadRequest, "event_id and device_token are required")
 		return
 	}
 	if req.Status != "delivered" {
@@ -200,7 +206,7 @@ func (a *API) confirmDelivery(w http.ResponseWriter, r *http.Request) {
 	found, err := a.store.ConfirmDelivery(r.Context(), req.EventID, req.DeviceToken, time.Now())
 	if err != nil {
 		a.log.Error("confirm delivery", "event_id", req.EventID, "device", req.DeviceToken, "err", err)
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "could not record confirmation"})
+		writeError(w, http.StatusInternalServerError, "could not record confirmation")
 		return
 	}
 	if !found {
@@ -221,11 +227,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 		return true
 	}
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-		writeJSON(w, http.StatusRequestEntityTooLarge,
-			map[string]any{"error": fmt.Sprintf("body larger than %d bytes", maxBodyBytes)})
+		writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("body larger than %d bytes", maxBodyBytes))
 		return false
 	}
-	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+	writeError(w, http.StatusBadRequest, "invalid json")
 	return false
 }
 
@@ -233,4 +238,8 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": msg})
 }

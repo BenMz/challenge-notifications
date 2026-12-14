@@ -456,8 +456,8 @@ func (s *Store) FinishAttempt(ctx context.Context, attemptID int64, d Delivery, 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE attempts SET finished_at = ?, outcome = ?, http_status = ?, retry_after_ms = ?, error = ?
 		WHERE id = ?`,
-		ms(now), r.Outcome, nullInt(r.HTTPStatus), nullInt(int(r.RetryAfter/time.Millisecond)),
-		nullStr(r.Err), attemptID); err != nil {
+		ms(now), r.Outcome, nullIfZero(r.HTTPStatus), nullIfZero(int(r.RetryAfter/time.Millisecond)),
+		nullIfZero(r.Err), attemptID); err != nil {
 		return err
 	}
 
@@ -500,14 +500,11 @@ type querier interface {
 
 func ms(t time.Time) int64     { return t.UnixMilli() }
 func fromMS(v int64) time.Time { return time.UnixMilli(v) }
-func nullStr(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
-}
-func nullInt(v int) any {
-	if v == 0 {
+
+// nullIfZero stores v's zero value as NULL.
+func nullIfZero[T comparable](v T) any {
+	var zero T
+	if v == zero {
 		return nil
 	}
 	return v
